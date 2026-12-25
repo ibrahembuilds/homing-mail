@@ -115,7 +115,7 @@ CREATE TABLE IF NOT EXISTS messages (
     click_count INTEGER NOT NULL DEFAULT 0,
     human_click INTEGER NOT NULL DEFAULT 0,
     bounced_at REAL,
-    bounce_type TEXT NOT NULL DEFAULT '',        -- hard | soft
+    bounce_type TEXT NOT NULL DEFAULT '',        -- hard | soft | blocked
     complained_at REAL,
     unsubscribed_at REAL,
     payload TEXT NOT NULL DEFAULT '',            -- JSON body for non-campaign mail
@@ -431,6 +431,19 @@ MIGRATIONS = [
         PRIMARY KEY (campaign_id, contact_id)
     )
     """,
+    # 10: who got the emails of a deleted campaign, so the links in them keep working
+    """
+    CREATE TABLE sent_mail (
+        message_id TEXT PRIMARY KEY,
+        email TEXT NOT NULL,
+        deleted_at REAL NOT NULL
+    );
+    CREATE TABLE page_notes (
+        token TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        created_at REAL NOT NULL
+    )
+    """,
 ]
 
 # What the columns above hold:
@@ -456,6 +469,12 @@ MIGRATIONS = [
 #   campaigns.skip_risky   also leave out system mailboxes and likely typos
 #   team.role              owner | admin | member (see team.py); password_hash is only used without
 #                          a mail server; session_epoch changes to sign someone out everywhere
+#   messages.bounce_type   hard (dead address) | soft (full or temporary) | blocked (the receiver refused
+#                          this sender or message; the address stays on the list)
+#   sent_mail              delivered emails whose campaign was deleted: unsubscribing, clicking and spam
+#                          reports must keep working for as long as the email sits in someone's inbox
+#   page_notes             what one page hands to the next (AI previews, drafts, import results); a cookie
+#                          holds only the token, because browsers drop cookies over 4 KB
 #   agent_threads.kind     outreach (the main agent) | offer (helps write the owner's offer)
 #   agent_threads.status   idle | running | error; activity = what a running turn is doing now,
 #                          heartbeat_at = last sign of life (see agent_runs.py)

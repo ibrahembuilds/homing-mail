@@ -9,7 +9,7 @@ from .. import (ai, contacts, domainsetup, leadtools, mailview, news, perlead, p
 from ..ai_common import ProviderError
 from ..db import loads, now
 from ..sender import local_time, timezone
-from .ui import PAGE, _back, _brief_fields, _cfg, _db, bp
+from .ui import PAGE, _back, _brief_fields, _cfg, _db, _hand_over, _handed_over, bp
 
 
 # -- inbox --------------------------------------------------------------------------
@@ -56,6 +56,7 @@ def inbox_reply(reply_id):
     if row['read_at'] is None:
         db.run('UPDATE replies SET read_at = ? WHERE id = ?', now(), reply_id)
     contact = db.one('SELECT * FROM contacts WHERE id = ?', row['contact_id']) if row['contact_id'] else None
+    kept = _handed_over(f'reply_draft_{reply_id}')
     return flask.render_template(
         'inbox_reply.html', active='inbox', r=row, contact=contact,
         extra=loads(contact['fields']) if contact else {},
@@ -63,8 +64,8 @@ def inbox_reply(reply_id):
         campaign=db.one('SELECT * FROM campaigns WHERE id = ?', row['campaign_id']) if row['campaign_id'] else None,
         tasks=planner.open_tasks(db, contact_id=row['contact_id']) if contact else [],
         statuses=service.LEAD_STATUSES, categories=writer.CATEGORIES, quick_due=planner.QUICK_DUE,
-        ai_ready=ai.configured(db.settings()), session_draft=f'reply_draft_{reply_id}' in flask.session,
-        draft=flask.session.pop(f'reply_draft_{reply_id}', '') or (row['draft'] if not row['handled_at'] else ''))
+        ai_ready=ai.configured(db.settings()), session_draft=kept is not None,
+        draft=kept or (row['draft'] if not row['handled_at'] else ''))
 
 
 @bp.route('/inbox/<int:reply_id>/act', methods=['POST'])
@@ -79,14 +80,14 @@ def inbox_act(reply_id):
         flask.flash('Reply sent. It is in the conversation below and in the Email log.')
         return flask.redirect(flask.url_for('ui.inbox'))
     if action == 'draft':
-        flask.session[f'reply_draft_{reply_id}'] = form.get('text', '')
+        _hand_over(f'reply_draft_{reply_id}', form.get('text', ''))
         contact = db.one('SELECT * FROM contacts WHERE id = ?', row['contact_id']) if row['contact_id'] else None
         try:
             draft = writer.draft_reply(db, db.settings(), row, contact,
                                        writer.sent_text_for(db, _cfg(), row['message_id']), form.get('wish', ''))
         except (ai.NotConfigured, ProviderError, writer.WriterError) as exc:
             raise service.Problem(f'The AI could not write a draft: {exc}')
-        flask.session[f'reply_draft_{reply_id}'] = draft
+        _hand_over(f'reply_draft_{reply_id}', draft)
         return flask.redirect(target + '#answer')
     if action == 'done':
         db.run('UPDATE replies SET handled_at = ?, read_at = COALESCE(read_at, ?) WHERE id = ?', now(), now(), reply_id)

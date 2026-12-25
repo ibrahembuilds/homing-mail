@@ -137,7 +137,7 @@
   <section class="card flush">
     <div class="card-head"><h2>Recent bounces and failures</h2><a class="small" href="{{ url_for('ui.emails') }}?kind=campaign&amp;status=bounced">See all</a></div>
     <div class="table-wrap"><table><thead><tr><th>Recipient</th><th>Result</th><th>Mail server reply</th></tr></thead><tbody>
-    {% for f in failures %}<tr><td class="mono small">{{ f.to_email }}</td><td>{{ ui.badge(f.status, (f.bounce_type ~ ' bounce') if f.bounce_type else f.status) }}</td><td class="small muted">{{ f.error|truncate(160) }}</td></tr>{% endfor %}
+    {% for f in failures %}<tr><td class="mono small">{{ f.to_email }}</td><td>{{ ui.badge(f.status, 'blocked by receiver' if f.bounce_type == 'blocked' else (f.bounce_type ~ ' bounce') if f.bounce_type else f.status) }}</td><td class="small muted">{{ f.error|truncate(160) }}</td></tr>{% endfor %}
     </tbody></table></div>
   </section>
   {% endif %}

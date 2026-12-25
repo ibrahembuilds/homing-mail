@@ -55,17 +55,24 @@ case "${1:-help}" in
     ./install.sh --yes
     ;;
   backup)
+    # The archive holds every password and all mail: nobody but the owner may read it, also while it is written.
+    umask 077
     mkdir -p backups
     file="backups/$(date +%Y-%m-%d-%H%M).tar.gz"
+    trap 'rm -f data/campaigns/backup.db "$file.part"' EXIT
     say "Backing up to $file"
-    # The campaign database is copied consistently while it runs.
+    # The campaign database is copied consistently while it runs; the live files are then left out.
+    # Without that copy they all go in, the write-ahead log included: it can hold the latest changes.
+    skip=(--exclude='data/redis')
     compose exec -T campaigns python -c "
 import sqlite3; src = sqlite3.connect('/data/campaigns.db'); dst = sqlite3.connect('/data/backup.db')
-src.backup(dst); dst.close(); src.close()" 2>/dev/null || echo "  (campaign service not running: copying files as they are)"
-    tar -czf "$file" homing.env .env overrides data --exclude='data/redis' --exclude='data/campaigns/campaigns.db-wal' \
-        --exclude='data/campaigns/campaigns.db-shm'
-    rm -f data/campaigns/backup.db
-    chmod 600 "$file"
+src.backup(dst); dst.close(); src.close()" 2>/dev/null \
+      && skip+=(--exclude='data/campaigns/campaigns.db' --exclude='data/campaigns/campaigns.db-*') \
+      || { rm -f data/campaigns/backup.db; echo "  (campaign service not running: copying files as they are)"; }
+    # Exit code 1 means a file changed while it was read, which a running mail server does; 2 is a real failure.
+    tar "${skip[@]}" -czf "$file.part" homing.env .env overrides data || [ $? -eq 1 ] \
+      || die "The backup could not be written (is the disk full, or are you not root? Try: sudo ./manage.sh backup)."
+    mv "$file.part" "$file"
     say "Done: $file ($(du -h "$file" | cut -f1)). Copy it somewhere off this server."
     ;;
   restore)
@@ -73,11 +80,20 @@ src.backup(dst); dst.close(); src.close()" 2>/dev/null || echo "  (campaign serv
     printf 'This replaces the current data and settings with the backup. Type YES to continue: '
     read -r answer
     [ "$answer" = "YES" ] || die "Cancelled."
+    tar -tzf "$2" >/dev/null || die "$2 is damaged; nothing was changed."
     compose down
-    tar -xzf "$2"
+    # The current data is set aside, not overwritten: files newer than the backup would otherwise be mixed in,
+    # and a restore of the wrong file could not be undone.
+    old="data.before-restore-$(date +%Y%m%d-%H%M%S)"
+    if [ -d data ]; then mv data "$old"; fi
+    if ! tar -xzpf "$2"; then
+      if [ -d "$old" ]; then rm -rf data && mv "$old" data; fi
+      die "The backup could not be unpacked; the earlier data is back in place. Run ./manage.sh start."
+    fi
     if [ -f data/campaigns/backup.db ]; then mv data/campaigns/backup.db data/campaigns/campaigns.db; rm -f data/campaigns/campaigns.db-wal data/campaigns/campaigns.db-shm; fi
     compose up -d
     say "Restored from $2"
+    if [ -d "$old" ]; then echo "  The data from before is in $old. Delete it once everything looks right."; fi
     ;;
   password)
     [ -n "${2:-}" ] || die "Usage: ./manage.sh password you@yourdomain.com"

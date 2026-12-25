@@ -22,12 +22,87 @@ MSGID_RE = re.compile(r'Message-ID:\s*<([0-9a-f]{32})@', re.IGNORECASE)
 ADDR_RE = re.compile(r'[A-Za-z0-9.!#$%&\'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}')
 SOFT_BOUNCE_LIMIT = 3
 
+# What a refusal is about. Only a dead address may cost a lead their place on the list; a server
+# that refuses *us* (a blocklist, a missing DKIM record, a used-up daily limit) says nothing about them.
+_STATUS_RE = re.compile(r'(?<![\d.])([245]\.\d{1,3}\.\d{1,3})(?![\d.]*\d)')
+_ADDRESS_RE = re.compile(r'[\w.+-]+@[\w.-]+')
+_CODE_RE = re.compile(r'(?:^|[\s:;])([245]\d\d)(?=[ -])')
+_SIZE_RE = re.compile(r'(?i)(message|mail|content) (size|is too (large|big)|too (large|big))|size limit')
+_LIMIT_RE = re.compile(
+    r'(?i)submissionquotaexceeded|(daily|hourly)\s+(\w+\s+){0,3}(limit|quota)|'
+    r'(sending|outgoing)\s+(rate\s+)?(limit|quota)s?\b|unusual sending activity')
+_FULL_RE = re.compile(r'(?i)\b(mailbox|inbox|account|quota)\b.{0,40}\b(full|over ?quota|exceeded|size limit)\b|'
+                      r'\bover quota\b|out of storage')
+_SENDER_RE = re.compile(r'(?i)\bsender\b.{0,30}\b(rejected|denied|invalid|unknown|blocked|not|cannot be verified)\b|'
+                        r'bad outbound sender|return[- ]path')
+_BLOCKLIST_RE = re.compile(r'(?i)block ?list|black ?list|spamhaus|spamcop|barracuda|\bsorbs\b|\bdnsbl\b|\brbl\b|'
+                           r'client host|\breputation\b|\bblocked\b|\bblock list\b|(?<!not )\blisted (at|in|on|by)\b')
+_DEAD_RE = re.compile(
+    r"(?i)\b(user|recipient|mailbox|account|address)\b.{0,60}?\b(unknown|not found|does ?n[o'\u2019]?t exist|not exist|"
+    r"unavailable|invalid|inactive|no longer|not listed|disabled)\b|"
+    r"\b(unknown|invalid|no such) (local )?(user|recipient|mailbox|address|person|account|domain)\b|"
+    r"\bno mailbox\b|\bnot a valid (mailbox|user|recipient)\b|doesn['\u2019]?t have an? \S+ account|"
+    r"\b(domain|host)( or domain)?( name)? (does not exist|not found)\b")
+_POLICY_RE = re.compile(r'(?i)\bpolicy\b|\bspam\b|relay|authenticat|\bspf\b|\bdkim\b|\bdmarc\b|\bdenied\b|\bbanned\b|'
+                        r'too many|\brate\b|\bcontent\b|\bvirus\b|not (allowed|permitted|authori[sz]ed)|prohibit|'
+                        r'reverse dns|\bptr\b')
+
+_BY_STATUS = {
+    '5.1.1': 'hard', '5.1.2': 'hard', '5.1.3': 'hard', '5.1.6': 'hard', '5.1.10': 'hard',   # no such address
+    '5.2.1': 'soft', '5.2.2': 'soft', '5.2.121': 'soft', '5.2.122': 'soft',   # switched off, full, too much mail
+    '5.1.7': 'blocked', '5.1.8': 'blocked',                                   # our own address is refused
+    '5.2.3': 'blocked', '5.3.4': 'blocked',                                   # this message is too large
+    '5.1.90': 'limit', '5.4.5': 'limit',                                      # our own provider's daily limit
+}
+
+
+def classify(status, text):
+    """What a refusal means for the address:
+    hard     it does not exist: never mail it again
+    soft     temporary, or a full mailbox: give up after a few in a row
+    blocked  the receiver refuses this sender or this message; the address may be fine
+    limit    our own provider accepts nothing more from this account for now
+    """
+    text = _ADDRESS_RE.sub('', text or '')   # someone at spam@ or full@ must not sway the wording
+    if not status:
+        found = _STATUS_RE.search(text)
+        status = found.group(1) if found else ''
+    found = _CODE_RE.search(text)
+    code = found.group(1) if found else ''
+    if status.startswith('4') or (not status and code.startswith('4')):
+        return 'soft'
+    major = '.'.join(status.split('.')[:2])
+    detail = status.split('.')[2] if status.count('.') == 2 else ''
+    # First the codes that leave no doubt; the wording differs per provider and only fills the gaps.
+    if status in _BY_STATUS:
+        return _BY_STATUS[status]
+    if _LIMIT_RE.search(text):
+        return 'limit'
+    if _FULL_RE.search(text):
+        return 'soft'
+    if _SIZE_RE.search(text) or _SENDER_RE.search(text):
+        return 'blocked'
+    if major == '5.1' and detail != '0':
+        return 'hard'
+    if _BLOCKLIST_RE.search(text):
+        return 'blocked'
+    if _DEAD_RE.search(text):
+        return 'hard'
+    if major == '5.4':
+        return 'hard' if detail in ('1', '4', '310') else 'soft'
+    if major in ('5.2', '5.3'):
+        return 'soft'
+    if major in ('5.5', '5.6', '5.7') or _POLICY_RE.search(text) or code == '554':
+        return 'blocked'
+    return 'soft' if code == '552' else 'hard'
+
 
 def parse_report(raw):
     """Classifies a mailbox message.
 
     Returns None for ordinary mail, otherwise a dict with
-    kind ('bounce' | 'complaint'), message_id, recipient, hard, detail.
+    kind ('bounce' | 'complaint'), message_id, recipient, type (hard | soft |
+    blocked, for bounces), hard, detail.
     """
     msg = email.message_from_bytes(raw, policy=email.policy.default)
     text = raw.decode('utf-8', 'replace')
@@ -78,12 +153,21 @@ def parse_report(raw):
             status = (found.group(1)[0] + '.0.0') if found else ''
     if not status and not message_id:
         return None
-    hard = status.startswith('5') or (not status and action.lower() == 'failed')
-    # Full mailbox and similar conditions are reported as 5.2.x but are temporary.
-    if status.startswith(('5.2.2', '5.2.1', '5.3.')) or status.startswith('4'):
-        hard = False
-    return {'kind': 'bounce', 'message_id': message_id, 'recipient': recipient, 'hard': hard,
+    # Without a diagnostic line, the explanation is in the part people read.
+    reason = diagnostic or _readable(msg)
+    type_ = classify(status, reason)
+    if type_ == 'limit':
+        type_ = 'blocked'   # it did leave here; somebody further on ran out
+    return {'kind': 'bounce', 'message_id': message_id, 'recipient': recipient, 'type': type_, 'hard': type_ == 'hard',
             'detail': ' '.join(f'{status} {diagnostic}'.split())[:500]}
+
+
+def _readable(msg):
+    part = msg.get_body(preferencelist=('plain',))
+    try:
+        return part.get_content()[:4000] if part is not None else ''
+    except (LookupError, ValueError, KeyError, AttributeError):
+        return ''
 
 
 def _field(body, name):
@@ -96,6 +180,36 @@ def _address(value):
     return found.group(0).lower() if found else ''
 
 
+def record_bounce(db, message, type_, detail, address=None):
+    """Marks a message as bounced and decides what that means for its recipient."""
+    ts = now()
+    address = address or message['to_email']
+    with db.tx():
+        db.run("UPDATE messages SET status = 'bounced', bounced_at = ?, bounce_type = ?, error = ? WHERE id = ?",
+               ts, type_, detail, message['id'])
+        events.record(db, message, 'bounced', detail=detail, extra={'bounce': {'type': type_}})
+        if type_ == 'hard':
+            contacts.suppress(db, address, 'bounced', detail)
+        elif type_ == 'soft':
+            count = _soft_streak(db, address, message['id'])
+            db.run('UPDATE contacts SET soft_bounces = ? WHERE email = ?', count, address)
+            if count >= SOFT_BOUNCE_LIMIT:
+                contacts.suppress(db, address, 'bounced', f'{count} soft bounces in a row: {detail}')
+
+
+def _soft_streak(db, address, message_id):
+    """How many of the latest emails to an address, up to this one, bounced softly in a row."""
+    streak = 0
+    for row in db.q("SELECT bounce_type FROM messages WHERE to_email = ? AND bounce_type != 'blocked' "
+                    "AND COALESCE(sent_at, bounced_at) <= (SELECT COALESCE(sent_at, bounced_at) FROM messages "
+                    "WHERE id = ?) ORDER BY COALESCE(sent_at, bounced_at) DESC, rowid DESC LIMIT ?",
+                    address, message_id, SOFT_BOUNCE_LIMIT):
+        if row['bounce_type'] != 'soft':
+            break
+        streak += 1
+    return streak
+
+
 def apply_report(db, report):
     """Applies a parsed report. Returns True when it matched a message."""
     message = None
@@ -105,7 +219,11 @@ def apply_report(db, report):
         message = db.one('SELECT * FROM messages WHERE to_email = ? AND sent_at IS NOT NULL '
                          'ORDER BY sent_at DESC LIMIT 1', report['recipient'])
     if message is None:
-        return False
+        # The campaign was deleted, but what the report says about the address still counts.
+        left = db.val('SELECT email FROM sent_mail WHERE message_id = ?', report.get('message_id') or '')
+        if left and (report['kind'] == 'complaint' or report['hard']):
+            contacts.suppress(db, left, 'complained' if report['kind'] == 'complaint' else 'bounced', report['detail'])
+        return bool(left)
     ts = now()
     address = message['to_email']
     with db.tx():
@@ -117,17 +235,7 @@ def apply_report(db, report):
             return True
         if message['bounced_at'] is not None:
             return True
-        kind = 'hard' if report['hard'] else 'soft'
-        db.run("UPDATE messages SET status = 'bounced', bounced_at = ?, bounce_type = ?, error = ? WHERE id = ?",
-               ts, kind, report['detail'], message['id'])
-        events.record(db, message, 'bounced', detail=report['detail'], extra={'bounce': {'type': kind}})
-        if report['hard']:
-            contacts.suppress(db, address, 'bounced', report['detail'])
-        else:
-            db.run('UPDATE contacts SET soft_bounces = soft_bounces + 1 WHERE email = ?', address)
-            count = db.val('SELECT soft_bounces FROM contacts WHERE email = ?', address, default=0)
-            if count >= SOFT_BOUNCE_LIMIT:
-                contacts.suppress(db, address, 'bounced', f'{count} soft bounces in a row: {report["detail"]}')
+        record_bounce(db, message, report.get('type') or ('hard' if report['hard'] else 'soft'), report['detail'])
     return True
 
 

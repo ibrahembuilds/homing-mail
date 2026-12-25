@@ -64,6 +64,7 @@ _STATS_SQL = """SELECT {group} COUNT(*) AS sent,
     SUM(CASE WHEN clicked_at IS NOT NULL THEN 1 ELSE 0 END) AS clicked,
     SUM(CASE WHEN bounced_at IS NOT NULL OR status = 'bounced' THEN 1 ELSE 0 END) AS bounced,
     SUM(CASE WHEN bounce_type = 'hard' THEN 1 ELSE 0 END) AS hard,
+    SUM(CASE WHEN bounce_type = 'blocked' THEN 1 ELSE 0 END) AS blocked,
     SUM(CASE WHEN complained_at IS NOT NULL OR status = 'complained' THEN 1 ELSE 0 END) AS complained,
     SUM(CASE WHEN unsubscribed_at IS NOT NULL THEN 1 ELSE 0 END) AS unsubscribed
   FROM messages WHERE kind != 'test' AND status IN ('sent', 'bounced', 'complained')
@@ -73,7 +74,8 @@ _STATS_SQL = """SELECT {group} COUNT(*) AS sent,
 def _rates(row):
     sent = row['sent'] or 0
     pct = lambda n: round(100.0 * (n or 0) / sent, 2) if sent else 0.0
-    out = {key: row[key] or 0 for key in ('sent', 'opened', 'clicked', 'bounced', 'hard', 'complained', 'unsubscribed')}
+    out = {key: row[key] or 0 for key in ('sent', 'opened', 'clicked', 'bounced', 'hard', 'blocked', 'complained',
+                                             'unsubscribed')}
     out.update(open_rate=pct(row['opened']), click_rate=pct(row['clicked']), bounce_rate=pct(row['bounced']),
                complaint_rate=pct(row['complained']), unsubscribe_rate=pct(row['unsubscribed']))
     out['levels'] = {m: _level(m, out[f'{m}_rate']) if sent >= 20 else 'few' for m in THRESHOLDS}
@@ -96,7 +98,14 @@ def stats(db, days=WINDOW_DAYS):
                                     else 'Removed account')
         per_account.append(item)
     advice = []
-    if total['levels']['bounce'] in ('warn', 'bad'):
+    share = lambda n: 100.0 * n / total['sent'] if total['sent'] >= 20 else 0.0
+    if _level('bounce', share(total['blocked'])) != 'good':
+        last = db.val("SELECT error FROM messages WHERE bounce_type = 'blocked' AND bounced_at >= ? "
+                      'ORDER BY bounced_at DESC LIMIT 1', since, default='')
+        advice.append(f'{total["blocked"]} emails were blocked by the receiving servers because of this sender, not '
+                      'because of the addresses. Check Domain & DNS, look your server up on the blocklist named in the '
+                      f'answer, and send less until it clears. Last answer: {last[:200]}')
+    if _level('bounce', share(total['bounced'] - total['blocked'])) != 'good':
         advice.append('Too many emails bounce. Check addresses before sending (Leads → Check emails) and remove '
                       'old lists.')
     if total['levels']['complaint'] in ('warn', 'bad'):

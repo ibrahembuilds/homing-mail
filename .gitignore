@@ -9,6 +9,7 @@ __pycache__/
 /deploy/homing.env
 /deploy/.env
 /deploy/data/
+/deploy/data.before-restore-*/
 /deploy/overrides/
 /deploy/backups/
 

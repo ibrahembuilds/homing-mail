@@ -140,7 +140,7 @@ fi
 if [ "$PROXY_MODE" = auto ]; then
   PROXY_MODE=none
   if [ "$CONFIG_ONLY" = 0 ] && docker network inspect coolify >/dev/null 2>&1 \
-     && docker ps --format '{{.Names}}' | grep -qx coolify-proxy; then
+     && docker ps --format '{{.Names}}' | grep -x coolify-proxy >/dev/null; then
     PROXY_MODE=coolify
   fi
 fi
@@ -225,7 +225,7 @@ fi
 WEB_PORTS="80 443"
 [ "$PROXY_MODE" = coolify ] && WEB_PORTS=""
 for port in 25 465 587 993 $WEB_PORTS; do
-  if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]$port\$"; then
+  if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | awk '{print $4}' | grep -E "[:.]$port\$" >/dev/null; then
     docker compose ps -q front >/dev/null 2>&1 && [ -n "$(docker compose ps -q front 2>/dev/null)" ] \
       || warn "Port $port is already in use by another program. Stop it (for example a web server or postfix) first."
   fi

@@ -13,6 +13,7 @@ shapes follow the conventions popularised by transactional email services:
 """
 import collections
 import datetime
+import sqlite3
 import threading
 import time
 from email.utils import parseaddr
@@ -152,7 +153,14 @@ def send_email():
         existing = db.one('SELECT id FROM messages WHERE idempotency_key = ?', key)
         if existing:
             return {'id': existing['id']}
-    return {'id': queue_single(db, kind='api', idempotency_key=key, **fields)}
+    try:
+        return {'id': queue_single(db, kind='api', idempotency_key=key, **fields)}
+    except sqlite3.IntegrityError:
+        # The same request arrived twice at once, and the other one was stored first.
+        existing = db.one('SELECT id FROM messages WHERE idempotency_key = ?', key) if key else None
+        if existing is None:
+            raise
+        return {'id': existing['id']}
 
 
 @bp.route('/emails/batch', methods=['POST'])
@@ -227,13 +235,7 @@ def create_contact():
            'last_name': str(data.get('last_name') or ''),
            'fields': {str(k): str(v) for k, v in properties.items()}}
     with db.tx():
-        if list_id is not None:
-            contacts.import_rows(db, list_id, [row])
-        elif not db.one('SELECT id FROM contacts WHERE email = ?', email):
-            ts = now()
-            db.run('INSERT INTO contacts (email, first_name, last_name, fields, created_at, updated_at) '
-                   'VALUES (?, ?, ?, ?, ?, ?)', email, row['first_name'], row['last_name'],
-                   flask.json.dumps(row['fields']), ts, ts)
+        contacts.import_rows(db, list_id, [row])
         if data.get('unsubscribed') is True:
             contacts.suppress(db, email, 'unsubscribed', 'Set through the API')
     contact_id = db.val('SELECT id FROM contacts WHERE email = ?', email)

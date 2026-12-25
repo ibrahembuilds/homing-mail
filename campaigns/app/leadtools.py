@@ -12,7 +12,6 @@ servers: providers treat that as address harvesting and block the sending IP.
 """
 import concurrent.futures
 import html as html_lib
-import ipaddress
 import json
 import re
 import socket
@@ -23,7 +22,7 @@ import dns.exception
 import dns.resolver
 import requests
 
-from . import contacts
+from . import contacts, netguard
 from .db import loads, now
 
 HUNTER_API = 'https://api.hunter.io/v2'
@@ -108,14 +107,22 @@ def _resolver():
 
 
 def dns_reachable():
-    """One live lookup (never cached): False when the resolver does not answer."""
+    """One live lookup (never cached): False when the resolver does not answer, or answers
+    that gmail.com does not exist. Such a resolver would declare every lead dead."""
     try:
-        _resolver().resolve('gmail.com', 'MX')
-        return True
-    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
-        return True
+        return len(_resolver().resolve('gmail.com', 'MX')) > 0
     except dns.exception.DNSException:
         return False
+
+
+_dns_ok = None   # (when, whether) the resolver last proved that its "no such domain" can be believed
+
+
+def _believable():
+    global _dns_ok
+    if _dns_ok is None or now() - _dns_ok[0] > 60:
+        _dns_ok = (now(), dns_reachable())
+    return _dns_ok[1]
 
 
 def check_domain(db, domain):
@@ -166,7 +173,7 @@ def _lookup(domain):
             resolver.resolve(domain, 'A')
             accepts = True
         except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
-            accepts = False
+            accepts = False if _believable() else None
         except dns.exception.DNSException:
             accepts = None
     except dns.exception.DNSException:
@@ -482,6 +489,9 @@ def list_quality(db, list_id):
 
 
 # -- reading a company website ----------------------------------------------------------------
+ALLOWED_PORTS = (None, 80, 443)
+
+
 def _public_host(host):
     """True when every address the host name points to is on the public internet.
     Stops a lead record from making the server fetch its own internal services."""
@@ -490,7 +500,7 @@ def _public_host(host):
     except (socket.gaierror, UnicodeError):
         return False
     addresses = {info[4][0] for info in infos}
-    return bool(addresses) and all(ipaddress.ip_address(a.split('%')[0]).is_global for a in addresses)
+    return bool(addresses) and all(netguard.is_public(a) for a in addresses)
 
 
 def _safe_get(url, max_redirects=3):
@@ -498,14 +508,14 @@ def _safe_get(url, max_redirects=3):
         parsed = urlparse(url)
         if parsed.scheme not in ('http', 'https') or not parsed.hostname:
             raise ToolError('Only web addresses (http or https) can be read.')
-        if parsed.port not in (None, 80, 443):
+        if parsed.port not in ALLOWED_PORTS:
             raise ToolError('Only standard web ports can be read.')
         if not _public_host(parsed.hostname):
             raise ToolError(f'{parsed.hostname} is not a public website.')
         try:
-            reply = requests.get(url, timeout=(5, 10), allow_redirects=False, stream=True,
-                                 headers={'User-Agent': 'Mozilla/5.0 (compatible; CampaignsResearch/1.0)',
-                                          'Accept': 'text/html,application/xhtml+xml'})
+            reply = netguard.request('GET', url, timeout=(5, 10), allow_redirects=False, stream=True,
+                                     headers={'User-Agent': 'Mozilla/5.0 (compatible; CampaignsResearch/1.0)',
+                                              'Accept': 'text/html,application/xhtml+xml'})
         except requests.RequestException:
             raise ToolError(f'Could not reach {parsed.hostname}.')
         if reply.is_redirect or reply.status_code in (301, 302, 303, 307, 308):

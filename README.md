@@ -167,7 +167,12 @@ Run these from the `deploy` folder:
 ```
 
 Copy your backups off the server. Everything that matters is in
-`deploy/data/` and `deploy/homing.env`.
+`deploy/data/` and `deploy/homing.env`. A backup holds all mail and every
+password, so keep it as safe as the server itself. Run `backup` and `restore`
+with `sudo`: the mail server's files belong to root.
+
+A restore sets the current data aside in `deploy/data.before-restore-<date>`
+instead of overwriting it. Delete that folder once everything looks right.
 
 ### Settings
 
@@ -192,8 +197,8 @@ the parts that matter easy to get right:
 
 - **Authentication:** SPF, DKIM, DMARC and reverse DNS, checked for you.
 - **Warm-up:** a new server starts at 50 emails a day and grows 50% daily.
-- **Clean lists:** bounces and spam complaints are never mailed again.
-- **One-click unsubscribe** in every campaign. It cannot be turned off.
+- **Clean lists:** addresses that do not exist and people who report spam are never mailed again. When a provider refuses *your server* (a blocklist, a missing DKIM record, a daily limit), the lead stays on the list and the campaign pauses or waits.
+- **One-click unsubscribe** in every campaign. It cannot be turned off, and the link keeps working after you delete the campaign.
 - **Content check:** flags patterns that land in junk, and scores each email with the server's spam filter.
 
 Only email people who agreed to hear from you. Bought or scraped lists are
@@ -224,6 +229,8 @@ curl https://mail.yourdomain.com/campaigns/api/emails \
 Webhooks (**Settings → Webhooks**) send `email.sent`, `opened`, `clicked`,
 `bounced`, `complained`, `unsubscribed` and `failed` events, signed with
 `X-Webhook-Signature: sha256=HMAC(secret, timestamp + "." + body)`.
+`bounced` events carry `bounce.type`: `hard` (the address is dead), `soft`
+(full or temporary) or `blocked` (the receiver refused this sender or message).
 
 ## Run it on your computer
 

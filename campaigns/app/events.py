@@ -5,7 +5,7 @@ import time
 
 import requests
 
-from . import security
+from . import netguard, security
 from .db import now
 
 EVENT_TYPES = ('queued', 'sent', 'failed', 'opened', 'clicked', 'bounced',
@@ -48,8 +48,8 @@ def record(db, message, type_, *, automated=False, link_id=None, ip='', user_age
 RETRY_DELAYS = (30, 120, 600, 3600, 6 * 3600)
 
 
-def deliver_webhooks(db, limit=20):
-    """Sends pending webhook deliveries; called from the worker loop."""
+def deliver_webhooks(db, limit=20, allow_private=False):
+    """Sends pending webhook deliveries; called from the worker. Returns how many were tried."""
     ts = now()
     rows = db.q("SELECT d.*, w.url, w.secret FROM webhook_deliveries d JOIN webhooks w ON w.id = d.webhook_id "
                 "WHERE d.status = 'pending' AND d.next_attempt_at <= ? AND w.active = 1 "
@@ -66,9 +66,12 @@ def deliver_webhooks(db, limit=20):
         }
         ok, response = False, ''
         try:
-            reply = requests.post(row['url'], data=body, headers=headers, timeout=10, allow_redirects=False)
+            reply = netguard.request('POST', row['url'], allow_private=allow_private, data=body, headers=headers,
+                                     timeout=10, allow_redirects=False)
             ok = 200 <= reply.status_code < 300
             response = f'HTTP {reply.status_code}'
+        except netguard.PrivateAddress as exc:
+            response = str(exc)[:300]
         except requests.RequestException as exc:
             response = type(exc).__name__
         attempts = row['attempts'] + 1
@@ -83,3 +86,4 @@ def deliver_webhooks(db, limit=20):
                    attempts, response, now() + RETRY_DELAYS[attempts - 1], row['id'])
     # Keep the table from growing without bound.
     db.run("DELETE FROM webhook_deliveries WHERE status != 'pending' AND created_at < ?", ts - 14 * 86400)
+    return len(rows)

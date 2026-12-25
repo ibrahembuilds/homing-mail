@@ -207,7 +207,7 @@ def pick(db, campaign, today, follow=None):
         if not follow['active']:
             return None, f'{follow["email"]} is paused'
         if follow['retry_at'] > ts:
-            return None, f'{follow["email"]} could not connect: {follow["last_error"]}'
+            return None, f'{follow["email"]} could not send: {follow["last_error"]}'
         if counts.get(follow['id'], 0) >= follow['daily_limit']:
             return None, f'{follow["email"]} reached its daily limit of {follow["daily_limit"]}'
         return follow, ''
@@ -221,12 +221,12 @@ def pick(db, campaign, today, follow=None):
         total = sum(a['daily_limit'] for a in accounts if a['active'])
         return None, f'All email accounts reached their daily limits ({total} emails today); resumes tomorrow'
     errors = '; '.join(f'{a["email"]}: {a["last_error"]}' for a in accounts if a['active'] and a['retry_at'] > ts)
-    return None, f'Email accounts could not connect, retrying shortly. {errors}'[:500]
+    return None, f'Email accounts could not send, retrying later. {errors}'[:500]
 
 
 def mark_down(db, account, error):
     db.run("UPDATE mailboxes SET status = 'error', last_error = ?, retry_at = ? WHERE id = ?",
-           str(error)[:300], now() + RETRY_AFTER, account['id'])
+           str(error)[:300], now() + getattr(error, 'wait', RETRY_AFTER), account['id'])
 
 
 def mark_ok(db, account):

@@ -396,7 +396,7 @@ def test_bounces_and_complaints_update_lists(env):
     hard = bounces.parse_report(DSN.format(mid=ids['ana@example.com'], rcpt='ana@example.com', status='5.1.1',
                                            diag='550 5.1.1 user unknown').encode())
     assert hard == {'kind': 'bounce', 'message_id': ids['ana@example.com'], 'recipient': 'ana@example.com',
-                    'hard': True, 'detail': '5.1.1 smtp; 550 5.1.1 user unknown'}
+                    'type': 'hard', 'hard': True, 'detail': '5.1.1 smtp; 550 5.1.1 user unknown'}
     assert bounces.apply_report(env.db, hard)
     assert contacts.is_suppressed(env.db, 'ana@example.com')['reason'] == 'bounced'
 
@@ -524,7 +524,7 @@ def test_webhooks_are_signed_and_delivered(env):
         from app.sender import queue_single
         queue_single(env.db, kind='api', from_email='a@example.com', to=['b@example.com'], subject='s', html='<p>x</p>')
         env.engine.tick()
-        events.deliver_webhooks(env.db)
+        events.deliver_webhooks(env.db, allow_private=env.cfg.WEBHOOK_PRIVATE)   # as the worker calls it
     finally:
         server.shutdown()
     assert len(received) == 1                                   # "queued" was not subscribed

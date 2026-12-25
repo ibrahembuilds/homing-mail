@@ -1,8 +1,11 @@
 """Team page: who can sign in, with which role. Registered on the ui blueprint."""
+import hmac
+
 import flask
 
 from .. import service, team
 from .ui import _cfg, _db, bp, current_user
+from .ui_outreach import _safe_next
 
 
 def _problem(exc):
@@ -107,7 +110,8 @@ def me_password():
     form = flask.request.form
     new = form.get('new', '')
     current_ok = team.check_password(me, form.get('current', '')) or (
-        me['email'] == cfg.OWNER_EMAIL and cfg.ADMIN_PASSWORD and form.get('current', '') == cfg.ADMIN_PASSWORD)
+        me['email'] == cfg.OWNER_EMAIL and cfg.ADMIN_PASSWORD
+        and hmac.compare_digest(form.get('current', '').encode(), cfg.ADMIN_PASSWORD.encode()))
     if not current_ok:
         raise service.Problem('Your current password is not right.')
     if len(new) < 10:
@@ -117,4 +121,4 @@ def me_password():
     team.set_password(db, me['email'], new)
     flask.session['epoch'] = team.get(db, me['email'])['session_epoch']   # stay signed in here
     flask.flash('Password changed. You were signed out everywhere else.')
-    return flask.redirect(flask.request.form.get('next') or flask.url_for('ui.home'))
+    return flask.redirect(_safe_next(form.get('next')) or flask.url_for('ui.home'))

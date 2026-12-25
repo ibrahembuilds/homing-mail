@@ -87,7 +87,7 @@ def by_list(db, since=0):
 
 
 def by_domain(db, since=0, campaign_id=None, limit=12):
-    where, args = 'm.created_at >= ? AND m.sent_at IS NOT NULL', [since]
+    where, args = 'm.created_at >= ? AND (m.sent_at IS NOT NULL OR m.bounced_at IS NOT NULL)', [since]
     if campaign_id:
         where += ' AND m.campaign_id = ?'
         args.append(campaign_id)
@@ -101,7 +101,7 @@ def by_account(db, since=0):
     rows = db.q(
         f"SELECT COALESCE(m.mailbox_id, 0) AS key, COALESCE(b.email, 'This server') AS label, {M_COUNTS} "
         "FROM messages m LEFT JOIN mailboxes b ON b.id = m.mailbox_id "
-        "WHERE m.kind = 'campaign' AND m.created_at >= ? AND m.sent_at IS NOT NULL "
+        "WHERE m.kind = 'campaign' AND m.created_at >= ? AND (m.sent_at IS NOT NULL OR m.bounced_at IS NOT NULL) "
         "GROUP BY COALESCE(m.mailbox_id, 0) ORDER BY COUNT(*) DESC", since)
     return [_finish(r) for r in rows]
 

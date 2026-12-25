@@ -171,6 +171,9 @@ def process(db, settings, raw, mailbox, uid):
 
 def unsubscribe_lead(db, address, contact=None, message_id=None, reply_id=None):
     contacts.suppress(db, address, 'unsubscribed', 'Asked in a reply')
+    if contact is not None and contact['email'].lower() != address.lower():
+        # They answered from another address; the one on our list is the one that must stop.
+        contacts.suppress(db, contact['email'], 'unsubscribed', f'Asked in a reply from {address}')
     if message_id:
         db.run('UPDATE messages SET unsubscribed_at = COALESCE(unsubscribed_at, ?) WHERE id = ?', now(), message_id)
     if reply_id:
