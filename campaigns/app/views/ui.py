@@ -13,7 +13,7 @@ import flask
 
 from markupsafe import Markup
 
-from .. import (agent, agent_runs, bounces, contacts, dnscheck, leadtools, mailboxes, offers, perlead, planner,
+from .. import (agent, agent_runs, ai_anthropic, bounces, contacts, leadtools, mailboxes, perlead, planner,
                 prospects, security, sender, service, stats, team, textfmt, writer)
 from ..ai_common import ProviderError
 from ..config import DEFAULT_SETTINGS, SECRET_SETTINGS
@@ -33,6 +33,27 @@ def _db():
 
 def _cfg():
     return flask.current_app.cfg
+
+
+# -- handing something to the next page ---------------------------------------------
+def _hand_over(name, value):
+    """Keeps a value for this browser's next page. Only a token goes into the session:
+    it travels in a cookie, and browsers silently drop one that grows past 4 KB."""
+    db, token = _db(), secrets.token_urlsafe(18)
+    db.run('DELETE FROM page_notes WHERE token = ? OR created_at < ?',
+           flask.session.get(f'note_{name}', ''), now() - 86400)
+    db.run('INSERT INTO page_notes (token, value, created_at) VALUES (?, ?, ?)', token, json.dumps(value), now())
+    flask.session[f'note_{name}'] = token
+
+
+def _handed_over(name, default=None):
+    """The value kept for this page, once."""
+    token = flask.session.pop(f'note_{name}', None)
+    if token is None:
+        return default
+    value = _db().val('SELECT value FROM page_notes WHERE token = ?', token)
+    _db().run('DELETE FROM page_notes WHERE token = ?', token)
+    return default if value is None else json.loads(value)
 
 
 # -- authentication and CSRF -----------------------------------------------------
@@ -176,7 +197,6 @@ def logout():
 
 # -- home -------------------------------------------------------------------------
 def _setup_checklist(db, settings):
-    cfg = _cfg()
     return [
         {'done': bool(contacts.normalize_email(settings['from_email'])), 'text': 'Set your default sender address',
          'href': flask.url_for('ui.settings') + '#sender'},
@@ -238,7 +258,7 @@ def lists():
         if rows:
             summary = prospects.import_upload(db, list_id, rows)
             summary['columns'] = columns
-            flask.session['import_summary'] = summary
+            _hand_over('import_summary', summary)
         return flask.redirect(flask.url_for('ui.list_detail', list_id=list_id))
     rows = [{'row': r, 'counts': contacts.list_counts(db, r['id'])} for r in db.q('SELECT * FROM lists ORDER BY id DESC')]
     return flask.render_template('lists.html', active='lists', lists=rows)
@@ -272,7 +292,7 @@ def list_detail(list_id):
                    *args, default=0)
     members = db.q(f'SELECT c.* FROM list_members m JOIN contacts c ON c.id = m.contact_id WHERE {where} '
                    'ORDER BY m.added_at DESC, c.id DESC LIMIT ? OFFSET ?', *args, PAGE, (page - 1) * PAGE)
-    summary = flask.session.pop('import_summary', None)
+    summary = _handed_over('import_summary')
     return flask.render_template(
         'list.html', active='lists', list=row, counts=contacts.list_counts(db, list_id),
         members=[dict(m, extra=_brief_fields(loads(m['fields']))) for m in members], total=total, page=page,
@@ -352,7 +372,7 @@ def list_import(list_id):
     rows, columns = _read_upload(required=True)
     summary = prospects.import_upload(db, list_id, rows)
     summary['columns'] = columns
-    flask.session['import_summary'] = summary
+    _hand_over('import_summary', summary)
     return flask.redirect(flask.url_for('ui.list_detail', list_id=list_id))
 
 
@@ -486,7 +506,7 @@ def campaign(campaign_id):
                              "JOIN contacts c ON c.id = p.contact_id WHERE p.campaign_id = ? "
                              "AND p.status IN ('done', 'edited', 'failed') ORDER BY p.updated_at DESC LIMIT 3",
                              campaign_id) if row['ai_mode'] in writer.AI_MODES else [],
-        preview_results=flask.session.pop(f'ai_preview_{campaign_id}', None),
+        preview_results=_handed_over(f'ai_preview_{campaign_id}'),
         writer_error=db.state('writer_error'),
         accounts=mailboxes.summary(db, day_start(settings)),
         chosen_accounts=mailboxes.parse_ids(row['mailbox_ids']),
@@ -576,9 +596,9 @@ def campaign_save(campaign_id):
             results = writer.preview(db, settings, row, 3)
         except (agent.ai.NotConfigured, agent.ProviderError) as exc:
             raise service.Problem(str(exc))
-        flask.session[f'ai_preview_{campaign_id}'] = [
+        _hand_over(f'ai_preview_{campaign_id}', [
             {'email': r['contact']['email'], 'name': f'{r["contact"]["first_name"]} {r["contact"]["last_name"]}'.strip(),
-             'subject': r['subject'], 'body': r['body'], 'error': r['error']} for r in results]
+             'subject': r['subject'], 'body': r['body'], 'error': r['error']} for r in results])
         return flask.redirect(target + '#ai')
     if action == 'ai_all':
         added = writer.ensure_rows(db, row)
@@ -1109,7 +1129,7 @@ def settings():
         new_webhook_secret=flask.session.pop('new_webhook_secret', None),
         warmup_today=warmup_cap(values), bounce_status=loads(db.state('bounce_status'), default=None),
         local_now=local_time(values).strftime('%H:%M'), api_base=_cfg().PUBLIC_URL + _cfg().URL_PREFIX + '/api',
-        anthropic_default=agent.ai_anthropic.DEFAULT_MODEL,
+        anthropic_default=ai_anthropic.DEFAULT_MODEL,
         reply_status=loads(db.state('reply_status'), default=None),
         ai_usage=db.q('SELECT * FROM ai_usage ORDER BY month DESC, kind LIMIT 12'))
 

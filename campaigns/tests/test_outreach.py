@@ -279,7 +279,7 @@ def test_inbox_reads_replies_sorts_them_and_answers_in_thread(env, fake_ai, monk
         'list_id': list_id, 'rate_per_hour': 100000})
     service.add_step(env.db, campaign_id, {'delay_days': 0.0001, 'html': '<p>Bump</p>'})
     service.schedule_campaign(env.db, env.db.settings(), campaign_id)
-    env.drain(rounds=1)
+    env.drain()
     FakeIMAP.store = [
         raw_reply('Ana Lopez <ana@example.com>', our_id(env, 'ana@example.com'), 'Sounds good, can we talk Thursday?'),
         raw_reply('Bob <bob@example.com>', our_id(env, 'bob@example.com'), 'I am away until Monday.',

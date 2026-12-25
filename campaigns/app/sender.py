@@ -15,7 +15,7 @@ import smtplib
 import ssl
 from zoneinfo import ZoneInfo
 
-from . import contacts, events, leadtools, mailboxes, security, writer
+from . import bounces, contacts, events, leadtools, mailboxes, security, writer
 from .db import loads, now
 from .render import Renderer
 
@@ -93,6 +93,11 @@ def campaign_delay(campaign):
 # -- SMTP ---------------------------------------------------------------------
 class ServerDown(Exception):
     """The mail server could not be reached or refused the session."""
+
+
+class SenderLimit(ServerDown):
+    """The provider accepts nothing more from this account for now. Nothing is lost: the email waits."""
+    wait = 3600   # seconds before the account is tried again
 
 
 class Mailer:
@@ -422,7 +427,7 @@ class Engine:
         except ServerDown as exc:
             log.warning('mail server unavailable: %s', exc)
             db.set_state('server_down', str(exc))
-            db.set_state('server_down_until', now() + 30)
+            db.set_state('server_down_until', now() + min(getattr(exc, 'wait', 30), 600))
         else:
             if db.state('server_down'):
                 db.set_state('server_down', '')
@@ -443,12 +448,17 @@ class Engine:
         for row in rows:
             payload = loads(row['payload'])
             recipients = [a for a in payload.get('to', []) + payload.get('cc', []) + payload.get('bcc', [])]
-            blocked = [a for a in recipients
-                       if (contacts.is_suppressed(db, a) or {'reason': ''})['reason'] in ('bounced', 'complained')]
+            # Outreach to one person stops at any opt-out, also one that came in while it waited for
+            # approval. Answers and API mail (receipts, password resets) stop only where mail is unwanted
+            # or cannot arrive.
+            stops = ('bounced', 'complained') + (('unsubscribed', 'manual') if row['kind'] in ('agent', 'single') else ())
+            reasons = {a: contacts.is_suppressed(db, a) for a in recipients}
+            blocked = [a for a in recipients if reasons[a] is not None and reasons[a]['reason'] in stops]
             recipients = [a for a in recipients if a not in blocked]
             if not recipients:
                 db.run("UPDATE messages SET status = 'failed', error = ? WHERE id = ? AND status = 'queued'",
-                       'Recipient is on the suppression list (earlier bounce or complaint)', row['id'])
+                       f'Recipient is on the suppression list ({reasons[blocked[0]]["reason"]})' if blocked else
+                       'No recipient', row['id'])
                 events.record(db, row, 'suppressed', detail=', '.join(blocked))
                 continue
             try:
@@ -576,17 +586,27 @@ class Engine:
                         reason, campaign['id'])
 
     def _reputation_guard(self, cid):
+        # Since the owner last resumed it after such a pause, else since the start. An address refused
+        # while sending has no sent_at, but it was tried and counts.
+        since = float(self.db.state(f'guard_from:{cid}', '0') or 0)
         row = self.db.one(
-            "SELECT SUM(CASE WHEN sent_at IS NOT NULL THEN 1 ELSE 0 END) AS sent, "
+            "SELECT COUNT(*) AS sent, "
             "SUM(CASE WHEN bounce_type = 'hard' THEN 1 ELSE 0 END) AS bounced, "
+            "SUM(CASE WHEN bounce_type = 'blocked' THEN 1 ELSE 0 END) AS blocked, "
             "SUM(CASE WHEN complained_at IS NOT NULL THEN 1 ELSE 0 END) AS complained "
-            "FROM messages WHERE campaign_id = ?", cid)
+            "FROM messages WHERE campaign_id = ? AND COALESCE(sent_at, bounced_at) >= ?", cid, since)
         sent = row['sent'] or 0
         if sent < GUARD_MIN_SENT:
             return ''
         if (row['bounced'] or 0) / sent > GUARD_BOUNCE_RATE:
             return (f'Paused automatically: {row["bounced"]} of {sent} messages hard-bounced '
                     f'(over {GUARD_BOUNCE_RATE:.0%}). Clean the list before resuming.')
+        if (row['blocked'] or 0) / sent > GUARD_BOUNCE_RATE:
+            last = self.db.val("SELECT error FROM messages WHERE campaign_id = ? AND bounce_type = 'blocked' "
+                               'ORDER BY bounced_at DESC LIMIT 1', cid, default='')
+            return (f'Paused automatically: {row["blocked"]} of {sent} messages were blocked by the receiving servers. '
+                    'The leads are kept. Fix the cause (Domain & DNS, a blocklist, or the content) before resuming. '
+                    f'Last answer: {last}')[:500]
         if (row['complained'] or 0) / sent > GUARD_COMPLAINT_RATE:
             return (f'Paused automatically: {row["complained"]} spam complaints on {sent} messages '
                     f'(over {GUARD_COMPLAINT_RATE:.1%}). Review the list and content before resuming.')
@@ -794,21 +814,28 @@ class Engine:
             return 'skip'
         attempts = row['attempts'] + 1
         try:
-            mailer.send(envelope, recipients, msg)
+            refused = mailer.send(envelope, recipients, msg) or {}
         except ServerDown:
             db.run("UPDATE messages SET status = 'queued', attempts = attempts - 1 WHERE id = ?", mid)
             raise
         except smtplib.SMTPRecipientsRefused as exc:
             error = _short(exc)
-            if all(code >= 500 for code, _ in exc.recipients.values()):
-                ts = now()
-                db.run("UPDATE messages SET status = 'bounced', bounced_at = ?, bounce_type = 'hard', error = ? "
-                       "WHERE id = ?", ts, error, mid)
-                events.record(db, row, 'bounced', detail=error, extra={'bounce': {'type': 'hard'}})
-                for address in exc.recipients:
+            types = {address: bounces.classify('', f'{code} {_text(reply)}')
+                     for address, (code, reply) in exc.recipients.items()}
+            if 'limit' in types.values():
+                self._limit(mid, error)
+            for address, type_ in types.items():
+                if type_ == 'hard':
                     contacts.suppress(db, address, 'bounced', error)
-                return 'bounced'
-            return self._retry(row, attempts, error)
+            if any(code < 500 for code, _ in exc.recipients.values()):
+                return self._retry(row, attempts, error)
+            if 'blocked' in types.values():
+                # Refused because of us, not because of them: the campaign stops after a few in a row.
+                db.run("UPDATE messages SET status = 'failed', error = ? WHERE id = ?", error, mid)
+                events.record(db, row, 'failed', detail=error)
+                return 'rejected'
+            bounces.record_bounce(db, row, 'soft' if 'soft' in types.values() else 'hard', error)
+            return 'bounced'
         except smtplib.SMTPServerDisconnected as exc:
             db.run("UPDATE messages SET status = 'failed', error = ? WHERE id = ?",
                    'Connection lost during send; not retried to avoid a duplicate', mid)
@@ -817,6 +844,8 @@ class Engine:
             return 'rejected'
         except smtplib.SMTPResponseException as exc:
             error = _short(exc)
+            if bounces.classify('', error) == 'limit':
+                self._limit(mid, error)
             if exc.smtp_code >= 500:
                 db.run("UPDATE messages SET status = 'failed', error = ? WHERE id = ?", error, mid)
                 events.record(db, row, 'failed', detail=error)
@@ -825,9 +854,20 @@ class Engine:
         except (OSError, smtplib.SMTPException) as exc:
             mailer.close()
             return self._retry(row, attempts, _short(exc))
-        db.run("UPDATE messages SET status = 'sent', sent_at = ?, error = '' WHERE id = ?", now(), mid)
-        events.record(db, row, 'sent')
+        # With several recipients the server may take the email for some and refuse the others.
+        note = _short(smtplib.SMTPRecipientsRefused(refused)) if refused else ''
+        for address, (code, reply) in refused.items():
+            if bounces.classify('', f'{code} {_text(reply)}') == 'hard':
+                contacts.suppress(db, address, 'bounced', f'{code} {_text(reply)}')
+        db.run("UPDATE messages SET status = 'sent', sent_at = ?, error = ? WHERE id = ?", now(),
+               f'Not delivered to everyone. {note}'[:500] if note else '', mid)
+        events.record(db, row, 'sent', detail=note)
         return 'sent'
+
+    def _limit(self, mid, error):
+        """Puts the message back in the queue, untouched, and rests the account."""
+        self.db.run("UPDATE messages SET status = 'queued', attempts = attempts - 1 WHERE id = ?", mid)
+        raise SenderLimit(f'Sending limit reached at the provider: {error}')
 
     def _retry(self, row, attempts, error):
         db = self.db

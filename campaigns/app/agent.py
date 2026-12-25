@@ -18,8 +18,8 @@ import logging
 import re
 import time
 
-from . import (ai, ai_anthropic, ai_openrouter, contacts, leadtools, mailboxes, news, offers, perlead, planner,
-               prospects, replies, service, stats, textfmt, writer)
+from . import (ai, ai_openrouter, contacts, leadtools, mailboxes, news, offers, perlead, planner,
+               prospects, replies, review, service, stats, textfmt, writer)
 from .ai_common import ProviderError
 from .db import loads, now
 from .sender import day_start, local_time, queue_single, warmup_cap
@@ -630,7 +630,7 @@ class Toolbox:
         need_approval = settings['ai_require_approval'] == '1'
         status = service.schedule_campaign(db, settings, campaign_id, send_at, need_approval=need_approval)
         row = service.get_campaign(db, campaign_id)
-        recipients = contacts.list_counts(db, row['list_id'])['active']
+        recipients = review.counts(db, row)['included']
         out = {'campaign_id': campaign_id, 'status': status, 'recipients': recipients,
                'start_local': _local(db, row['scheduled_at']), 'rate_per_hour': row['rate_per_hour']}
         if need_approval:

@@ -56,7 +56,8 @@ def counts(db, campaign):
     total = db.val("SELECT COUNT(*) FROM list_members m JOIN contacts c ON c.id = m.contact_id "
                    "WHERE m.list_id = ? AND c.status = 'active'", campaign['list_id'] or 0, default=0)
     out = db.val('SELECT COUNT(*) FROM campaign_skips s JOIN list_members m ON m.contact_id = s.contact_id '
-                 'AND m.list_id = ? WHERE s.campaign_id = ?', campaign['list_id'] or 0, campaign['id'], default=0)
+                 "AND m.list_id = ? JOIN contacts c ON c.id = s.contact_id WHERE s.campaign_id = ? "
+                 "AND c.status = 'active'", campaign['list_id'] or 0, campaign['id'], default=0)
     return {'total': total, 'left_out': out, 'included': total - out}
 
 

@@ -220,7 +220,8 @@ def parse_table(table):
 
 
 def import_rows(db, list_id, rows):
-    """Adds parsed rows to a list. Returns a summary of what happened."""
+    """Adds parsed rows to a list (or, without a list_id, only to the contacts).
+    Returns a summary of what happened."""
     summary = {'total': len(rows), 'added': 0, 'existing': 0, 'already_in_list': 0,
                'invalid': 0, 'duplicates': 0, 'role': 0, 'suppressed': 0, 'invalid_samples': []}
     seen = set()
@@ -264,9 +265,10 @@ def import_rows(db, list_id, rows):
                        json.dumps(merged), ts, contact_id)
             if email in suppressed:
                 summary['suppressed'] += 1
-            cur = db.run('INSERT OR IGNORE INTO list_members (list_id, contact_id, added_at) VALUES (?, ?, ?)',
-                         list_id, contact_id, ts)
-            if cur.rowcount == 0:
+            joined = list_id is None or db.run(
+                'INSERT OR IGNORE INTO list_members (list_id, contact_id, added_at) VALUES (?, ?, ?)',
+                list_id, contact_id, ts).rowcount
+            if not joined:
                 summary['already_in_list'] += 1
             elif new_contact:
                 summary['added'] += 1
@@ -276,15 +278,18 @@ def import_rows(db, list_id, rows):
 
 
 def suppress(db, email, reason, detail=''):
-    """Stops all future mail to an address."""
+    """Stops all future mail to an address. A spam complaint is final: a later
+    unsubscribe or bounce does not turn it into something that can be undone."""
     email = (email or '').strip().lower()
     if not email:
         return
     ts = now()
     with db.tx():
         db.run('INSERT INTO suppressions (email, reason, detail, created_at) VALUES (?, ?, ?, ?) '
-               'ON CONFLICT(email) DO UPDATE SET reason = excluded.reason, detail = excluded.detail',
+               "ON CONFLICT(email) DO UPDATE SET reason = excluded.reason, detail = excluded.detail "
+               "WHERE suppressions.reason != 'complained'",
                email, reason, detail[:500], ts)
+        reason, detail = db.one('SELECT reason, detail FROM suppressions WHERE email = ?', email)
         status = 'unsubscribed' if reason == 'manual' else reason
         db.run('UPDATE contacts SET status = ?, status_reason = ?, updated_at = ? WHERE email = ?',
                status, detail[:500], ts, email)

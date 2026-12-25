@@ -220,6 +220,10 @@ class Renderer:
                       f'<a href="{html_lib.escape(unsub)}" style="color:#888">Unsubscribe</a>'
                       + (f'<br>{html_lib.escape(address)}' if address else '') + '</div>')
             html = insert_footer(html, footer)
+        elif address and html_lib.escape(address) not in html and address not in html:
+            # The author placed the unsubscribe link; the postal address is still required by law.
+            html = insert_footer(html, f'<div style="margin-top:18px;font-family:{EMAIL_FONT};font-size:12px;'
+                                       f'line-height:1.5;color:#888">{html_lib.escape(address)}</div>')
         else:
             html = html.replace(FOOTER_MARK, '')
 
@@ -230,6 +234,8 @@ class Renderer:
             text += '\n\n' + signature
         if not UNSUB_TAG_RE.search(text_source):
             text += f'\n\n--\nUnsubscribe: {unsub}' + (f'\n{address}' if address else '')
+        elif address and address not in text:
+            text += f'\n\n{address}'
 
         if tracking and campaign['track_clicks']:
             html = self.track_links(html, mid, campaign['id'], skip=(unsub,))

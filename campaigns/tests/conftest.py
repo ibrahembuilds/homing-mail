@@ -31,3 +31,4 @@ class FakeResolver:
 @pytest.fixture(autouse=True)
 def no_real_dns(monkeypatch):
     monkeypatch.setattr(leadtools, '_resolver', FakeResolver)
+    monkeypatch.setattr(leadtools, '_dns_ok', None)

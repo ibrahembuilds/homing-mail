@@ -347,6 +347,10 @@ def check_campaign(db, cfg, settings, campaign):
         for finding in spamcheck.lint(subject, step['html'], '', ''):
             if finding['level'] != 'ok' and 'no-reply' not in finding['title']:
                 findings.append(dict(finding, title=f'Follow-up {step["position"]}: {finding["title"]}'))
+    if not (settings.get('postal_address') or '').strip():
+        findings.append({'level': 'warn', 'title': 'No postal address',
+                         'advice': 'Anti-spam law in many countries (CAN-SPAM in the US, for example) requires your '
+                                   'postal address in every campaign email. Add it in Settings.'})
     if len(findings) > 1:
         findings = [f for f in findings if f['level'] != 'ok']
     rspamd = spamcheck.rspamd_check(cfg.RSPAMD_URL, msg.as_bytes(), from_email, contact['email'], timeout=6)
@@ -409,6 +413,9 @@ def set_state(db, campaign_id, action):
         db.run("UPDATE campaigns SET status = 'paused', hold_reason = 'Paused by you', updated_at = ? WHERE id = ?",
                ts, campaign_id)
     elif action == 'resume' and status == 'paused':
+        if campaign['hold_reason'].startswith('Paused automatically'):
+            # The guard starts counting afresh; the old numbers would only pause it again at once.
+            db.set_state(f'guard_from:{campaign_id}', ts)
         db.run("UPDATE campaigns SET status = 'sending', hold_reason = '', next_send_at = ?, updated_at = ? "
                "WHERE id = ?", ts, ts, campaign_id)
     elif action == 'unschedule' and status in ('scheduled', 'pending_approval'):
@@ -438,6 +445,11 @@ def duplicate_campaign(db, campaign_id):
         db.run('INSERT INTO campaign_steps (campaign_id, position, delay_days, send_if, as_reply, subject, html, '
                'created_at) SELECT ?, position, delay_days, send_if, as_reply, subject, html, ? '
                'FROM campaign_steps WHERE campaign_id = ?', new_id, ts, campaign_id)
+        if campaign['ai_mode'] == 'own':
+            # Written by hand or taken from the upload; nothing could write them again. (AI texts are rewritten.)
+            db.run("INSERT INTO personalizations (campaign_id, contact_id, status, subject, body, model, updated_at) "
+                   "SELECT ?, contact_id, status, subject, body, model, ? FROM personalizations "
+                   "WHERE campaign_id = ? AND status = 'edited'", new_id, ts, campaign_id)
     return new_id
 
 
@@ -590,8 +602,12 @@ def delete_campaign(db, campaign_id):
     if campaign['status'] in ('sending', 'scheduled'):
         raise Problem('Cancel the campaign before deleting it')
     with db.tx():
+        # The emails are still in people's inboxes: their unsubscribe and other links must keep working.
+        db.run('INSERT OR IGNORE INTO sent_mail (message_id, email, deleted_at) SELECT id, to_email, ? '
+               'FROM messages WHERE campaign_id = ? AND sent_at IS NOT NULL', now(), campaign_id)
+        if not campaign['started_at']:
+            db.run('DELETE FROM links WHERE campaign_id = ?', campaign_id)
         db.run('DELETE FROM events WHERE campaign_id = ?', campaign_id)
-        db.run('DELETE FROM links WHERE campaign_id = ?', campaign_id)
         db.run('DELETE FROM campaigns WHERE id = ?', campaign_id)
 
 

@@ -80,7 +80,12 @@ def click(mid, link_id, sig):
     message = _message(mid)
     # The destination comes only from our own table, never from the request,
     # so this cannot be used as an open redirect.
-    if link is None or message is None or link['campaign_id'] != (message['campaign_id'] or 0):
+    if link is None:
+        flask.abort(404)
+    if message is None:
+        # The campaign was deleted; the signature still proves we put this link in that email.
+        return flask.redirect(link['url'], code=302)
+    if link['campaign_id'] != (message['campaign_id'] or 0):
         flask.abort(404)
     ip, agent = client_ip(), flask.request.headers.get('User-Agent', '')
     automated = looks_automated(message, ip, agent, False)
@@ -117,11 +122,13 @@ def unsubscribe(mid, sig):
     if not security.verify(_cfg().SECRET_KEY, sig, 'u', mid):
         return flask.render_template('public.html', state='invalid'), 404
     message = _message(mid)
-    if message is None:
+    # An email outlives its campaign: after a delete, only the address it went to is kept.
+    email = message['to_email'] if message is not None else db.val(
+        'SELECT email FROM sent_mail WHERE message_id = ?', mid)
+    if not email:
         return flask.render_template('public.html', state='invalid'), 404
-    if message['kind'] == 'test':
+    if message is not None and message['kind'] == 'test':
         return flask.render_template('public.html', state='test')
-    email = message['to_email']
     if flask.request.method == 'POST':
         if flask.request.form.get('action') == 'resubscribe':
             current = contacts.is_suppressed(db, email)
@@ -131,7 +138,7 @@ def unsubscribe(mid, sig):
         # Reached both by the button below and by mail clients' one-click
         # unsubscribe (RFC 8058), which POSTs "List-Unsubscribe=One-Click".
         with db.tx():
-            first = message['unsubscribed_at'] is None
+            first = message is not None and message['unsubscribed_at'] is None
             if first:
                 db.run('UPDATE messages SET unsubscribed_at = ? WHERE id = ?', now(), mid)
             contacts.suppress(db, email, 'unsubscribed', 'Used the unsubscribe link')

@@ -2,10 +2,11 @@
 
     python -m app.worker
 
-Three loops run side by side, so a slow mailbox or AI call never holds up
-sending:
+Four loops run side by side, so a slow mailbox, webhook or AI call never holds
+up sending:
 - sender: hands queued mail to the mail server at the campaign's pace, queues
-  follow-ups as they fall due, delivers webhooks;
+  follow-ups as they fall due;
+- webhooks: tells other systems what happened;
 - reader: reads the bounce mailbox, the reply mailbox and the inbox of every
   connected email account, lets the AI sort new replies;
 - writer: writes each lead's personal email for campaigns with AI writing on.
@@ -31,12 +32,22 @@ def _sender(cfg, db, stop):
         sent = 0
         try:
             sent = engine.tick()
-            events.deliver_webhooks(db)
             db.set_state('worker_heartbeat', now())
         except Exception:
             log.exception('sending pass failed')
             stop.wait(5)
         stop.wait(0.2 if sent else 1.0)
+
+
+def _webhooks(cfg, db, stop):
+    while not stop.is_set():
+        tried = 0
+        try:
+            tried = events.deliver_webhooks(db, allow_private=cfg.WEBHOOK_PRIVATE)
+        except Exception:
+            log.exception('webhook pass failed')
+            stop.wait(5)
+        stop.wait(0.2 if tried else 1.0)
 
 
 def _reader(cfg, db, stop):
@@ -81,7 +92,8 @@ def run(cfg=None, stop=None):
     db.init(seed=cfg.SEED)
     log.info('worker started, database %s', cfg.DB_PATH)
     threads = [threading.Thread(target=loop, args=(cfg, DB(cfg.DB_PATH), stop), name=name, daemon=True)
-               for name, loop in (('sender', _sender), ('reader', _reader), ('writer', _writer))]
+               for name, loop in (('sender', _sender), ('webhooks', _webhooks), ('reader', _reader),
+                                  ('writer', _writer))]
     for thread in threads:
         thread.start()
     stop.wait()
